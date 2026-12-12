@@ -143,6 +143,7 @@ class MeshQualityAnalyzer:
     def _parse_nodes_v4(self, lines):
         """Parse Nodes section for GMSH 4.x format."""
         in_section = False
+        header_parsed = False
         expecting_node_ids = False
         expecting_coords = False
         current_node_ids = []
@@ -156,53 +157,51 @@ class MeshQualityAnalyzer:
                 continue
             if line == "$EndNodes":
                 break
-            if in_section and line:
-                parts = line.split()
+            if not in_section or not line:
+                continue
 
-                # Skip the header line (e.g., "54 2689 1 2689") - large numbers
-                if (
-                    len(parts) == 4
-                    and all(p.isdigit() for p in parts)
-                    and int(parts[1]) > 100
-                ):
-                    continue
+            parts = line.split()
 
-                # Entity block header: entityDim entityTag parametric numNodesInBlock
-                if len(parts) == 4 and not expecting_node_ids and not expecting_coords:
+            # Section header: numEntityBlocks numNodes minNodeTag maxNodeTag
+            if not header_parsed:
+                header_parsed = True
+                continue
+
+            # Entity block header: entityDim entityTag parametric numNodesInBlock
+            if not expecting_node_ids and not expecting_coords:
+                if len(parts) == 4:
                     try:
-                        _, _, _, num_nodes = map(
-                            int, parts
-                        )  # entity_dim, entity_tag, parametric, num_nodes
-                        current_node_ids = []
-                        node_cursor = 0
-                        nodes_in_block = num_nodes
-                        expecting_node_ids = True
-                        expecting_coords = False
-                        continue
+                        _, _, _, num_nodes = map(int, parts)
                     except ValueError:
-                        pass
+                        continue
+                    current_node_ids = []
+                    node_cursor = 0
+                    nodes_in_block = num_nodes
+                    expecting_node_ids = num_nodes > 0
+                    expecting_coords = False
+                continue
 
-                # Parse node IDs (one per line)
-                if expecting_node_ids and len(parts) == 1 and parts[0].isdigit():
+            # Parse node IDs (one per line)
+            if expecting_node_ids:
+                if len(parts) == 1 and parts[0].isdigit():
                     current_node_ids.append(int(parts[0]))
                     if len(current_node_ids) == nodes_in_block:
                         expecting_node_ids = False
                         expecting_coords = True
-                    continue
+                continue
 
-                # Parse coordinates (3 per line, one for each node ID)
-                if expecting_coords and len(parts) == 3:
-                    try:
-                        coords = [float(parts[0]), float(parts[1]), float(parts[2])]
-                        if node_cursor < len(current_node_ids):
-                            # A cursor keeps the block parse linear.
-                            self.nodes[current_node_ids[node_cursor]] = np.array(coords)
-                            node_cursor += 1
-                            if node_cursor >= len(current_node_ids):
-                                expecting_coords = False
-                    except ValueError:
-                        pass
-                    continue
+            # Parse coordinates (x y z [u [v [w]]], one line per node ID)
+            if expecting_coords and len(parts) >= 3:
+                try:
+                    coords = [float(parts[0]), float(parts[1]), float(parts[2])]
+                    if node_cursor < len(current_node_ids):
+                        # A cursor keeps the block parse linear.
+                        self.nodes[current_node_ids[node_cursor]] = np.array(coords)
+                        node_cursor += 1
+                        if node_cursor >= len(current_node_ids):
+                            expecting_coords = False
+                except ValueError:
+                    pass
 
     def _parse_nodes_legacy(self, lines):
         """Parse Nodes section for GMSH 2.x and earlier formats."""
@@ -238,8 +237,10 @@ class MeshQualityAnalyzer:
     def _parse_elements_v4(self, lines):
         """Parse Elements section for GMSH 4.x format."""
         in_section = False
+        header_parsed = False
         current_entity_type = None
         current_entity_tag = None
+        elements_remaining = 0
 
         for line in lines:
             line = line.strip()
@@ -248,77 +249,73 @@ class MeshQualityAnalyzer:
                 continue
             if line == "$EndElements":
                 break
-            if in_section and line:
-                parts = line.split()
+            if not in_section or not line:
+                continue
 
-                # Skip the overall section header line (e.g., "10 7221 1 7221")
-                if (
-                    len(parts) == 4
-                    and all(p.isdigit() for p in parts)
-                    and int(parts[1]) > 1000
-                    and int(parts[3]) > 1000
-                ):
-                    continue
+            parts = line.split()
 
-                # Entity block header: entityDim entityTag elementType numElementsInBlock
-                # Valid entity headers have small dim (0-3), reasonable element types (1-15), etc.
-                if (
-                    len(parts) == 4
-                    and all(p.isdigit() for p in parts)
-                    and int(parts[0]) <= 3
-                    and int(parts[2]) <= 15
-                ):
-                    _, entity_tag, elm_type, _ = map(int, parts)
+            # Section header: numEntityBlocks numElements minElementTag maxElementTag
+            if not header_parsed:
+                header_parsed = True
+                continue
+
+            # Entity block header: entityDim entityTag elementType numElementsInBlock
+            if elements_remaining == 0:
+                if len(parts) == 4:
+                    try:
+                        _, entity_tag, elm_type, num_elements = map(int, parts)
+                    except ValueError:
+                        continue
                     current_entity_type = elm_type
                     current_entity_tag = entity_tag
-                    continue
+                    elements_remaining = num_elements
+                continue
 
-                # Parse elements in GMSH 4.1 format (elementTag + node IDs)
-                if current_entity_type is not None:
-                    if current_entity_type == 4:  # 4-node tetrahedron
-                        if len(parts) >= 5:  # elementTag + 4 nodes
-                            try:
-                                elm_id = int(parts[0])
-                                node_ids = [int(p) for p in parts[1:5]]
+            elements_remaining -= 1
 
-                                # Find physical tag based on entity tag
-                                physical_tag = self._find_physical_tag_for_entity(
-                                    current_entity_tag, 3
-                                )
+            # Parse elements in GMSH 4.1 format (elementTag + node IDs)
+            if current_entity_type == 4:  # 4-node tetrahedron
+                if len(parts) >= 5:  # elementTag + 4 nodes
+                    try:
+                        elm_id = int(parts[0])
+                        node_ids = [int(p) for p in parts[1:5]]
 
-                                self.tetra_elements.append(
-                                    {
-                                        "id": elm_id,
-                                        "nodes": node_ids,
-                                        "physical_tag": physical_tag,
-                                    }
-                                )
-                                if physical_tag:
-                                    self.physical_groups.add(physical_tag)
-                            except ValueError:
-                                pass
-                    elif (
-                        current_entity_type == 2 and len(parts) >= 4
-                    ):  # 3-node triangle
-                        try:
-                            elm_id = int(parts[0])
-                            node_ids = [int(p) for p in parts[1:4]]
+                        # Find physical tag based on entity tag
+                        physical_tag = self._find_physical_tag_for_entity(
+                            current_entity_tag, 3
+                        )
 
-                            # Find physical tag based on entity tag
-                            physical_tag = self._find_physical_tag_for_entity(
-                                current_entity_tag, 2
-                            )
-
-                            element = {
+                        self.tetra_elements.append(
+                            {
                                 "id": elm_id,
                                 "nodes": node_ids,
                                 "physical_tag": physical_tag,
                             }
-                            self.surface_elements.append(element)
-                            if physical_tag:
-                                self.physical_groups.add(physical_tag)
-                        except ValueError:
-                            pass
+                        )
+                        if physical_tag:
+                            self.physical_groups.add(physical_tag)
+                    except ValueError:
+                        pass
+            elif current_entity_type == 2 and len(parts) >= 4:  # 3-node triangle
+                try:
+                    elm_id = int(parts[0])
+                    node_ids = [int(p) for p in parts[1:4]]
+
+                    # Find physical tag based on entity tag
+                    physical_tag = self._find_physical_tag_for_entity(
+                        current_entity_tag, 2
+                    )
+
+                    element = {
+                        "id": elm_id,
+                        "nodes": node_ids,
+                        "physical_tag": physical_tag,
+                    }
+                    self.surface_elements.append(element)
+                    if physical_tag:
+                        self.physical_groups.add(physical_tag)
+                except ValueError:
+                    pass
 
     def _parse_elements_legacy(self, lines):
         """Parse Elements section for GMSH 2.x and earlier formats."""
