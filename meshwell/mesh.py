@@ -554,7 +554,7 @@ class Mesh:
         global_3D_algorithm: int | Sequence[int] = 1,
         mesh_element_order: int = 1,
         verbosity: int | None = 0,
-        periodic_entities: list[tuple[str, str]] | None = None,  # noqa: ARG002
+        periodic_entities: list[tuple[str, str]] | None = None,
         optimization_flags: tuple[tuple[str, int]] | None = None,
         boundary_delimiter: str = "None",
         resolution_specs: dict = (),
@@ -665,6 +665,8 @@ class Mesh:
                 gmsh_version=gmsh_version,
                 mesh_element_order=mesh_element_order,
             )
+            if periodic_entities:
+                self._apply_periodic_boundaries(periodic_entities)
             self._apply_mesh_refinement(
                 background_remeshing_file=background_remeshing_file,
                 boundary_delimiter=boundary_delimiter,
